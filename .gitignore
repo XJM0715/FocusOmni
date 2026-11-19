@@ -1,0 +1,27 @@
+# ── Secrets ─────────────────────────────────────────────
+.env
+.env.*
+*_key*.txt
+
+# ── Evaluation outputs / data (not committed) ───────────
+*.json
+*.jsonl
+*.log
+*.err
+*.out
+grid_cache/
+output/
+# keep the released train/val/test split definition
+!concat_dataset/split_v2_70_10_20.json
+
+# ── Model checkpoints ───────────────────────────────────
+*.safetensors
+*.bin
+*.pt
+checkpoint-*/
+
+# ── Python / editor ─────────────────────────────────────
+__pycache__/
+*.pyc
+.vscode/
+.idea/

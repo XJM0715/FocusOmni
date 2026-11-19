@@ -1,0 +1,9 @@
+datasets:
+  - json_path: path/to/HumanOmniV2-main/src/open-r1-multimodal/data_config/emer_rewrite.json
+    data_root: path/to/data/videos
+
+  - json_path: path/to/HumanOmniV2-main/src/open-r1-multimodal/data_config/social_iq_v2_rewrite.json
+    data_root: path/to/data/videos
+
+  - json_path: path/to/HumanOmniV2-main/src/open-r1-multimodal/data_config/Video-R1_rewrite.json
+    data_root: path/to/data/Video-R1/videos

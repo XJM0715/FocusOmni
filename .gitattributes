@@ -1,0 +1,9 @@
+# Normalize line endings: keep LF in the repository so that shell scripts
+# and Python files work on Linux after cloning.
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.txt text eol=lf

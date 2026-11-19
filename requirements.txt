@@ -1,0 +1,15 @@
+transformers==4.52.0
+torch
+accelerate
+peft
+qwen_omni_utils
+decord
+av
+numpy
+pillow
+tqdm
+
+# optional: baseline evaluation (eval/eval_api.py, eval/eval_open.py)
+openai
+qwen_vl_utils
+torchvision
