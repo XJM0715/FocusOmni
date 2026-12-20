@@ -1,254 +1,219 @@
-"""
-FocusOmni on ConcatBench — two-stage grid-based temporal grounding.
+"""Evaluate FocusOmni on ConcatBench using a shared base and two LoRA adapters."""
 
-Stage 1: K×K grid image → visual search → <segment>start-end</segment>
-Stage 2: dense frames within segment → full 4-tag output (audio optional)
-
-Usage:
-  python eval_concat.py \
-      --model_path /path/to/FocusOmni \
-      --data_root /path/to/ConcatBench \
-      --grid_size 3 --max_frames 8 \
-      [--use_audio] [--refine] \
-      --output ./results.json
-"""
-
-import os, sys, json, argparse
+import argparse
+import json
+import os
+from pathlib import Path
 from collections import defaultdict
 
-import torch
-from tqdm import tqdm
-from transformers import Qwen2_5OmniThinkerForConditionalGeneration, Qwen2_5OmniProcessor
+from bench import DEFAULT_SPLIT, load_concat, use_local_window
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from grid_generator import generate_grid, build_time_mapping, get_video_duration
-from eval_core import (
+from grid_generator import generate_grid, build_time_mapping, get_video_duration  # noqa: E402
+from eval_core import (  # noqa: E402
     extract_tag, extract_segment, answer_acc, seg_iou, _rebuild_cells,
-    TYPE_HINTS, run_grid_stage1, run_video_stage1, run_dense_stage2,
-    get_video_info,
+    TYPE_HINTS, run_grid_stage1, run_dense_stage2,
 )
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--model_path', type=str, required=True)
-    parser.add_argument('--data_root', type=str,
-                        default='path/to/data/ConcatBench')
-    parser.add_argument('--max_frames', type=int, default=8)
-    parser.add_argument('--max_samples', type=int, default=None)
-    parser.add_argument('--resolution', type=int, default=896)
-    parser.add_argument('--grid_size', type=int, default=3)
-    parser.add_argument('--cell_size', type=int, default=340)
-    parser.add_argument('--refine', action='store_true')
-    parser.add_argument('--use_audio', action='store_true')
-    parser.add_argument('--no_grid', action='store_true',
-                        help='Skip grid → uniform sampling baseline')
-    parser.add_argument('--s1_only', action='store_true',
-                        help='Stage 1 only (grid segment prediction, no Stage 2 answer)')
-    parser.add_argument('--output', type=str, default='./results.json')
-    args = parser.parse_args()
-
-    device = torch.device('cuda'); dtype = torch.bfloat16
-    K = 0 if args.no_grid else args.grid_size; res = args.resolution; n_dense = args.max_frames
-    # Adaptive FPS (fps=N/duration) is FocusOmni's innovation; baseline uses fixed fps=1.0
-    use_adaptive = not args.no_grid
-
-    print(f'Loading: {args.model_path}')
-    model = Qwen2_5OmniThinkerForConditionalGeneration.from_pretrained(
-        args.model_path, torch_dtype=dtype, local_files_only=True).to(device).eval()
-    processor = Qwen2_5OmniProcessor.from_pretrained(args.model_path, use_fast=False, local_files_only=True)
+def load_answer(base_model, answer_adapter, processor_path, device):
+    import torch
+    from transformers import (Qwen2_5OmniProcessor,
+                              Qwen2_5OmniThinkerForConditionalGeneration)
+    from peft import PeftModel
+    print(f'Loading base: {base_model}', flush=True)
+    base = Qwen2_5OmniThinkerForConditionalGeneration.from_pretrained(
+        base_model, torch_dtype=torch.bfloat16, local_files_only=True)
+    print(f'Loading answer adapter: {answer_adapter}', flush=True)
+    model = PeftModel.from_pretrained(base, answer_adapter, adapter_name='answer')
+    model = model.to(device).eval()
+    processor = Qwen2_5OmniProcessor.from_pretrained(
+        processor_path or base_model, use_fast=False, local_files_only=True)
     if processor.tokenizer.pad_token is None:
         processor.tokenizer.pad_token = processor.tokenizer.eos_token
+    return model, processor
+
+
+def load_dual(base_model, grid_adapter, answer_adapter, processor_path, device):
+    model, processor = load_answer(base_model, answer_adapter, processor_path, device)
+    print(f'Loading grid adapter: {grid_adapter}', flush=True)
+    model.load_adapter(grid_adapter, adapter_name='grid', is_trainable=False)
+    return model.eval(), processor
+
+
+def snapshot(processor):
+    snap = {}
+    vp = getattr(processor, 'video_processor', None)
+    if vp is not None:
+        snap['video'] = (vp.max_pixels, vp.size)
+    ip = getattr(processor, 'image_processor', None)
+    if ip is not None:
+        snap['image'] = (ip.max_pixels, ip.size)
+    return snap
+
+
+def apply_eval_settings(processor, res):
     if hasattr(processor, 'video_processor'):
         processor.video_processor.max_pixels = res * res
-        processor.video_processor.size = {"shortest_edge": res}
+        processor.video_processor.size = {'shortest_edge': res}
     if hasattr(processor, 'image_processor'):
         processor.image_processor.max_pixels = 2 * 1024 * 1024
-        processor.image_processor.size = {"shortest_edge": 448}
+        processor.image_processor.size = {'shortest_edge': 448}
 
-    # Load data
-    qa_path = os.path.join(args.data_root, 'qa_4tag.json')
-    meta_path = os.path.join(args.data_root, 'meta.json')
-    with open(qa_path, 'r', encoding='utf-8') as f: qa_data = json.load(f)
-    meta_list = []
-    if os.path.exists(meta_path):
-        with open(meta_path, 'r', encoding='utf-8') as f: meta_list = json.load(f)
-    if args.max_samples: qa_data = qa_data[:args.max_samples]; meta_list = meta_list[:args.max_samples]
-    print(f'Samples: {len(qa_data)}  |  grid={K}x{K}  |  '
-          f'stage2={n_dense}f  |  audio={args.use_audio}  |  refine={args.refine}  |  res={res}²')
 
-    results = []; type_stats = defaultdict(lambda: {'correct': 0, 'total': 0})
-    all_ious = []; fallback_count = 0
-    grid_cache = "grid_cache"; os.makedirs(grid_cache, exist_ok=True)
+def restore(processor, snap):
+    vp = getattr(processor, 'video_processor', None)
+    if vp is not None and 'video' in snap:
+        vp.max_pixels, vp.size = snap['video']
+    ip = getattr(processor, 'image_processor', None)
+    if ip is not None and 'image' in snap:
+        ip.max_pixels, ip.size = snap['image']
 
-    for idx, item in enumerate(tqdm(qa_data, desc='FocusOmni-Concat')):
+
+def build_question(item):
+    pt = item.get('problem_type', 'free-form')
+    opts = item.get('options') or []
+    if opts:
+        q = item['problem'] + ' Options:\n' + '\n'.join(opts)
+        hint = TYPE_HINTS['emer_ov_mc'] if pt == 'emer_ov_mc' else TYPE_HINTS['multiple choice']
+    elif pt == 'judge':
+        q = item['problem']
+        hint = TYPE_HINTS['judge']
+    else:
+        q = item['problem']
+        hint = TYPE_HINTS.get(pt, ' Please provide your text answer within the <answer> </answer> tags.')
+    return q + hint
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--base_model', required=True)
+    p.add_argument('--grid_adapter', required=True)
+    p.add_argument('--answer_adapter', required=True)
+    p.add_argument('--processor_path', default=None)
+    p.add_argument('--data_root', required=True)
+    p.add_argument('--split_file', default=DEFAULT_SPLIT, type=Path)
+    p.add_argument('--split_name', choices=('train', 'val', 'test'), default='test')
+    p.add_argument('--grid_size', type=int, default=3)
+    p.add_argument('--cell_size', type=int, default=340)
+    p.add_argument('--max_frames', type=int, default=8)
+    p.add_argument('--resolution', type=int, default=896)
+    p.add_argument('--use_audio', action='store_true')
+    p.add_argument('--max_samples', type=int, default=0)
+    p.add_argument('--grid_cache', default='grid_cache/concat')
+    p.add_argument('--window_policy', choices=('strict', 'recorded'), default='recorded',
+                   help='use the archived acceptance rule by default')
+    p.add_argument('--output', required=True)
+    args = p.parse_args()
+    if args.max_frames < 2:
+        p.error('--max_frames must be at least 2')
+
+    qa, meta_list, indices = load_concat(
+        args.data_root, args.split_file, args.split_name, args.max_samples)
+
+    import torch
+    from tqdm import tqdm
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model, processor = load_dual(args.base_model, args.grid_adapter,
+                                 args.answer_adapter, args.processor_path, device)
+    snap = snapshot(processor)
+    apply_eval_settings(processor, args.resolution)
+    os.makedirs(args.grid_cache, exist_ok=True)
+
+    results = []
+    type_stats = defaultdict(lambda: {'correct': 0, 'total': 0})
+    ious = []
+    n_fallback = 0
+
+    for idx, qa_index in enumerate(tqdm(indices, desc='FocusOmni')):
+        item = qa[qa_index]
         try:
-            gt_answer = extract_tag(item['solution'], 'answer')
-            problem_type = item.get('problem_type', 'free-form')
-            meta = meta_list[idx] if idx < len(meta_list) else {}
+            video = os.path.join(args.data_root, item['video'])
+            if not os.path.exists(video):
+                continue
+            meta = meta_list[qa_index]
             gt_seg = meta.get('asked_segment_interval')
-            total_duration = meta.get('total_duration', None)
-            video_abs = os.path.join(args.data_root, item['video'])
-            data_type = item.get('data_type', 'video')
+            dur = meta.get('total_duration') or get_video_duration(video)
+            question = build_question(item)
+            pt = item.get('problem_type', 'free-form')
+            stem = os.path.splitext(os.path.basename(video))[0]
 
-            # Build question: every option-bearing type gets its options.
-            # (Event Sequence / AV Event Alignment / Context understanding /
-            #  Reasoning / Inference / Comparative also carry options.)
-            opts = item.get('options') or []
-            if opts:
-                question = item['problem'] + ' Options:\n'
-                for op in opts: question += op + '\n'
-                hint_key = 'emer_ov_mc' if problem_type == 'emer_ov_mc' else 'multiple choice'
+            grid = os.path.join(args.grid_cache,
+                                f'{stem}_grid{args.grid_size}x{args.grid_size}.jpg')
+            if not os.path.exists(grid):
+                generate_grid(video, K=args.grid_size, cell_size=args.cell_size,
+                              output_dir=args.grid_cache)
+            cells = _rebuild_cells(dur, args.grid_size)
+
+            # ── Stage 1 with the grid adapter ──
+            model.set_adapter('grid')
+            out1 = run_grid_stage1(model, processor, device, grid,
+                                   build_time_mapping(cells), question)
+            s, e = extract_segment(out1)
+
+            # ── Stage 2 with the answer adapter ──
+            model.set_adapter('answer')
+            if use_local_window(s, e, dur, args.window_policy):
+                seg = e - s
+                fps = args.max_frames / seg if seg > 0 else 1.0
+                timing = (f'Here is a video ({dur:.1f}s total). {args.max_frames} '
+                          f'frames are sampled from the identified relevant segment '
+                          f'({s:.1f}s-{e:.1f}s).\n')
+                start, end = s, e
             else:
-                question = item['problem']
-                hint_key = problem_type
-            full_question = question + TYPE_HINTS.get(hint_key,
-                ' Please provide your text answer within the <answer> </answer> tags.')
+                n_fallback += 1
+                fps = args.max_frames / dur if dur > 0 else 0.5
+                timing = (f'Here is a video ({dur:.1f}s total). {args.max_frames} '
+                          f'frames at {fps:.2f} fps.\n')
+                start, end = None, None
 
-            vid_dur = total_duration if total_duration else get_video_duration(video_abs)
+            out = run_dense_stage2(
+                model, processor, device, video, timing + question,
+                item.get('data_type', 'video'), args.max_frames, fps,
+                max_new_tokens=1024, sample_start=start, sample_end=end,
+                use_audio=args.use_audio)
 
-            # ── Stage 1: Grid visual search OR video sparse (baseline) ──
-            pred_s, pred_e = None, None
-            if K > 0:
-                # ── FocusOmni: Grid-based Stage 1 ──
-                vid_basename = os.path.splitext(os.path.basename(item['video']))[0]
-                grid_path1 = os.path.join(grid_cache, f"{vid_basename}_grid{K}x{K}.jpg")
-                if not os.path.exists(grid_path1):
-                    generate_grid(video_abs, K=K, cell_size=args.cell_size, output_dir=grid_cache)
-                cells1 = _rebuild_cells(vid_dur, K)
-
-                s1_output = run_grid_stage1(
-                    model, processor, device, grid_path1,
-                    build_time_mapping(cells1), full_question)
-                pred_s, pred_e = extract_segment(s1_output)
-
-                # Iterative refinement
-                if (args.refine and vid_dur > 60
-                        and pred_s is not None and pred_e is not None
-                        and pred_e - pred_s > 10):
-                    refine_key = f"{vid_basename}_grid{K}x{K}_r{pred_s:.0f}_{pred_e:.0f}"
-                    grid_path2 = os.path.join(grid_cache, f"{refine_key}.jpg")
-                    if not os.path.exists(grid_path2):
-                        generate_grid(video_abs, K=K, cell_size=args.cell_size,
-                                      output_dir=grid_cache, time_start=pred_s, time_end=pred_e)
-                    cells2 = _rebuild_cells(pred_e - pred_s, K, offset=pred_s)
-                    refine_q = (
-                        f"The relevant event was found between {pred_s:.0f}s-{pred_e:.0f}s. "
-                        f"Zoomed-in grid:\n\n{build_time_mapping(cells2)}\n\n"
-                        f"Pinpoint the exact segment: {full_question}")
-                    s1_refined = run_grid_stage1(model, processor, device, grid_path2,
-                                                  build_time_mapping(cells2), refine_q)
-                    refined_s, refined_e = extract_segment(s1_refined)
-                    if refined_s is not None: pred_s, pred_e = refined_s, refined_e
-            elif args.no_grid:
-                # ── Baseline: Video-based two-stage with FIXED fps=1.0 ──
-                # Fixed FPS (not adaptive) — this is the standard HumanOmniV2 setting.
-                # Adaptive FPS (fps=N/duration) is FocusOmni's innovation.
-                s1_frames = max(2, n_dense // 2)
-                s1_fps = 1.0
-                s1_timing = (
-                    f"Here is a {data_type} ({vid_dur:.1f}s total). "
-                    f"{s1_frames} frames are sampled at 1 fps.\n"
-                )
-                s1_output = run_video_stage1(
-                    model, processor, device, video_abs,
-                    s1_timing + full_question, data_type,
-                    s1_frames, s1_fps, max_new_tokens=256,
-                    use_audio=args.use_audio)
-                pred_s, pred_e = extract_segment(s1_output)
-
-            # ── Stage 2 (skip if --s1_only) ──
-            if args.s1_only:
-                s2_output = ""
-                pred_answer = ""
-                stage2_fallback = (pred_s is None)
-                if stage2_fallback: fallback_count += 1
-                s2_start = s2_end = None
-            else:
-                stage2_fallback = False
-                if pred_s is not None and pred_e is not None and pred_e > pred_s and n_dense > 0:
-                    seg_dur = pred_e - pred_s
-                    if use_adaptive:
-                        s2_fps = n_dense / seg_dur if seg_dur > 0 else 1.0
-                        s2_timing = (
-                            f"Here is a {data_type} ({vid_dur:.1f}s total). "
-                            f"{n_dense} frames are sampled from the identified "
-                            f"relevant segment ({pred_s:.1f}s-{pred_e:.1f}s).\n")
-                    else:
-                        s2_fps = 1.0
-                        s2_timing = (
-                            f"Here is a {data_type} ({vid_dur:.1f}s total). "
-                            f"{n_dense} frames are sampled at 1 fps "
-                            f"from segment ({pred_s:.1f}s-{pred_e:.1f}s).\n")
-                    s2_nf = n_dense; s2_start, s2_end = pred_s, pred_e
-                else:
-                    stage2_fallback = True; fallback_count += 1
-                    if use_adaptive:
-                        s2_fps = args.max_frames / vid_dur if vid_dur > 0 else 0.5
-                    else:
-                        s2_fps = 1.0
-                    s2_nf = args.max_frames; s2_start, s2_end = None, None
-                    s2_timing = (
-                        f"Here is a {data_type} ({vid_dur:.1f}s total). "
-                        f"{args.max_frames} frames at {s2_fps} fps.\n")
-
-                s2_output = run_dense_stage2(
-                    model, processor, device, video_abs,
-                    s2_timing + full_question, data_type,
-                    s2_nf, s2_fps, max_new_tokens=1024,
-                    sample_start=s2_start, sample_end=s2_end,
-                    use_audio=args.use_audio)
-                pred_answer = extract_tag(s2_output, 'answer') or s2_output
-                if pred_s is None: pred_s, pred_e = extract_segment(s2_output)
-            acc = answer_acc(pred_answer, gt_answer, problem_type)
-            iou = (seg_iou(pred_s, pred_e, gt_seg[0], gt_seg[1])
-                   if gt_seg and pred_s is not None else 0.0)
-            all_ious.append(iou)
-            type_stats[problem_type]['correct'] += acc
-            type_stats[problem_type]['total'] += 1
-
+            pred = extract_tag(out, 'answer') or out
+            gt = extract_tag(item['solution'], 'answer')
+            acc = answer_acc(pred, gt, pt)
+            iou = (seg_iou(s, e, *gt_seg)
+                   if gt_seg and start is not None else 0.0)
+            ious.append(iou)
+            type_stats[pt]['correct'] += acc
+            type_stats[pt]['total'] += 1
             results.append({
-                'video': item['video'], 'problem': item['problem'][:120],
-                'problem_type': problem_type, 'gt_answer': gt_answer,
-                'pred_answer': pred_answer, 'gt_segment': gt_seg,
-                'pred_segment': (pred_s, pred_e) if pred_s else None,
-                'answer_acc': acc, 'segment_iou': iou,
-                'stage2_fallback': stage2_fallback, 'output': s2_output,
+                'idx': idx, 'qa_index': qa_index, 'video': item['video'], 'problem_type': pt,
+                'gt_answer': gt, 'pred_answer': pred, 'acc': acc,
+                'gt_segment': gt_seg, 'pred_segment': (s, e),
+                'segment_iou': iou, 'fallback': start is None, 'output': out,
             })
-        except Exception as e:
+        except Exception as exc:
             import traceback
-            print(f'  [SKIP] {idx}: {type(e).__name__}: {e}')
+            print(f'  [SKIP] idx={idx}: {type(exc).__name__}: {exc}', flush=True)
             traceback.print_exc()
             continue
 
+    restore(processor, snap)
     n = len(results)
-    mean_acc = sum(r['answer_acc'] for r in results) / n if n else 0
-    mean_iou = sum(all_ious) / len(all_ious) if all_ious else 0
-
-    print(f'\n{"="*60}')
-    print(f'FOCUSOMNI CONCAT (n={n} grid={K}x{K} f={n_dense} audio={args.use_audio} refine={args.refine})')
-    print(f'{"="*60}')
-    print(f'Answer accuracy : {mean_acc:.4f}')
-    print(f'Segment IoU     : {mean_iou:.4f}')
-    if all_ious:
-        for th in [0.3, 0.5, 0.7]:
-            print(f'IoU@{th}          : {sum(1 for x in all_ious if x>=th)/len(all_ious):.4f}')
-    print(f'Fallbacks       : {fallback_count}/{n}')
-    for pt, c in sorted(type_stats.items()):
-        a = c['correct'] / c['total'] if c['total'] else 0
-        print(f'  {pt:25s}: {a:.3f} ({c["correct"]}/{c["total"]})')
-
-    with open(args.output, 'w', encoding='utf-8') as f:
-        json.dump({'summary': {
-            'config': {'grid_size': K, 'frames': n_dense, 'audio': args.use_audio,
-                       'refine': args.refine, 'resolution': res, 'fallbacks': fallback_count},
-            'mean_answer_accuracy': mean_acc, 'mean_segment_iou': mean_iou,
-            'iou_thresholds': {f'@0.{int(t*10)}': sum(1 for x in all_ious if x>=t)/len(all_ious) if all_ious else 0
-                               for t in [0.3, 0.5, 0.7]},
-            'per_problem_type': {pt: {'acc': c['correct']/c['total'] if c['total'] else 0, 'n': c['total']}
-                                 for pt, c in type_stats.items()},
-            'total_samples': n,
-        }, 'details': results}, f, indent=2, ensure_ascii=False)
+    mean_acc = sum(r['acc'] for r in results) / n if n else 0.0
+    mean_iou = sum(ious) / len(ious) if ious else 0.0
+    summary = {
+        'config': {'grid_size': args.grid_size, 'frames': args.max_frames,
+                   'audio': args.use_audio, 'resolution': args.resolution,
+                   'split': args.split_name, 'dual_adapter': True,
+                   'grid_adapter': os.path.basename(args.grid_adapter.rstrip('/')),
+                   'answer_adapter': os.path.basename(args.answer_adapter.rstrip('/')),
+                   'fallbacks': n_fallback, 'window_policy': args.window_policy},
+        'mean_answer_accuracy': mean_acc,
+        'mean_segment_iou': mean_iou,
+        'iou_thresholds': {f'@{t}': (sum(1 for x in ious if x >= t) / len(ious) if ious else 0.0)
+                           for t in (0.3, 0.5, 0.7)},
+        'total_samples': n,
+        'expected_samples': len(indices),
+    }
+    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+    json.dump({'summary': summary, 'details': results},
+              open(args.output, 'w', encoding='utf-8'), indent=2, ensure_ascii=False)
+    print(f'DUAL: n={n} acc={mean_acc:.4f} iou={mean_iou:.4f} fallback={n_fallback}')
     print(f'Saved to {args.output}')
 
 

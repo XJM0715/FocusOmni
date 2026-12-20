@@ -1,24 +1,4 @@
-"""
-Convert qa_4tag.json into SFT training format.
-
-[v3/v4 change] --split_file/--split_name: keep only the rows of the given
-split (variant-C component split; v3/v4 default 70/15/15, run_v4_7020.sh uses
-70/10/20). Training uses the train split; the test split is reserved for eval.
-Row indices refer to qa_4tag.json order, and the original index is preserved
-for the meta.json lookup.
-
-Output:
-  - segment_train.json : with <segment> prefix, full 4-tag loss
-  - replay_train.json  : without segment prefix, full loss on context/think/answer
-
-Usage:
-  python prepare_data.py \
-      --input /path/to/ConcatBench/qa_4tag.json \
-      --meta /path/to/ConcatBench/meta.json \
-      --split_file /path/to/split_v2_70_10_20.json --split_name train \
-      --output_dir ./data \
-      --replay_ratio 0.4
-"""
+"""Convert ConcatBench four-tag training annotations into answer and replay data."""
 
 import os
 import sys

@@ -26,6 +26,9 @@ import re
 import sys
 import time
 from collections import defaultdict
+from pathlib import Path
+
+from bench import DEFAULT_SPLIT, load_concat
 
 
 # ── Data / frames ────────────────────────────────────────────────────
@@ -324,7 +327,7 @@ def main():
                    choices=['qwen3vl', 'internvl3', 'gemma3', 'humanomniv2'])
     p.add_argument('--model_path', required=True)
     p.add_argument('--data_root', default='path/to/ConcatBench')
-    p.add_argument('--split_file', default=None)
+    p.add_argument('--split_file', type=Path, default=DEFAULT_SPLIT)
     p.add_argument('--split_name', default='test')
     p.add_argument('--n_frames', type=int, default=8)
     p.add_argument('--max_new_tokens', type=int, default=512)
@@ -334,22 +337,10 @@ def main():
     p.add_argument('--output', required=True)
     args = p.parse_args()
 
-    qa = json.load(open(os.path.join(args.data_root, 'qa_4tag.json'), encoding='utf-8'))
-    meta_path = os.path.join(args.data_root, 'meta.json')
-    meta_all = json.load(open(meta_path, encoding='utf-8')) if os.path.exists(meta_path) else []
-
-    meta_aligned = meta_all
-    if args.split_file:
-        split = json.load(open(args.split_file, encoding='utf-8'))
-        keep = set(split['splits'][args.split_name])
-        has_qidx = bool(qa) and 'qa_index' in qa[0]
-        idxs = ([i for i, q in enumerate(qa) if q.get('qa_index', 0) in keep]
-                if has_qidx else [i for i in sorted(keep) if i < len(qa)])
-        qa = [qa[i] for i in idxs]
-        meta_aligned = [meta_all[i] if i < len(meta_all) else {} for i in idxs]
-    if args.max_samples:
-        qa = qa[:args.max_samples]
-        meta_aligned = meta_aligned[:args.max_samples]
+    all_qa, metadata, idxs = load_concat(
+        args.data_root, args.split_file, args.split_name, args.max_samples)
+    qa = [all_qa[idx] for idx in idxs]
+    meta_aligned = [metadata[idx] for idx in idxs]
 
     print(f'[{args.model}] {len(qa)} QA | {os.path.basename(args.model_path)} '
           f'| {args.n_frames}f | split={args.split_name}', flush=True)

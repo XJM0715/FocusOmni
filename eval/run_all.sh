@@ -1,38 +1,31 @@
-#!/bin/bash
-#SBATCH -p gpu
-#SBATCH -G 1
-#SBATCH -N 1
-#SBATCH -n 1
-#SBATCH -o foc_cat_%j.out
-#SBATCH -e foc_cat_%j.err
-#SBATCH -J foc_cat
+#!/usr/bin/env bash
+# Usage: bash eval/run_all.sh BASE_MODEL GRID_ADAPTER ANSWER_ADAPTER CONCATBENCH [OUTPUT_DIR]
+set -euo pipefail
+if (( $# < 4 || $# > 5 )); then
+  echo "Usage: $0 BASE_MODEL GRID_ADAPTER ANSWER_ADAPTER CONCATBENCH [OUTPUT_DIR]" >&2
+  exit 2
+fi
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+python_bin="${PYTHON:-python}"
+base_model="$1"
+grid_adapter="$2"
+answer_adapter="$3"
+data="$4"
+output="${5:-results}"
+mkdir -p "$output"
 
-cd path/to/FocusOmni/eval
+"$python_bin" "$script_dir/eval_concat.py" \
+  --base_model "$base_model" --grid_adapter "$grid_adapter" --answer_adapter "$answer_adapter" \
+  --data_root "$data" --split_name test --grid_size 3 --max_frames 8 --resolution 896 \
+  --use_audio --output "$output/concat_896.json"
 
-PY=path/to/envs/focusomni_env/bin/python
-export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1
-export PYTHONWARNINGS="ignore"
+for variant in full no_grid no_audio grid2 grid4 grid5; do
+  "$python_bin" "$script_dir/eval_ablation.py" \
+    --variant "$variant" --base_model "$base_model" --grid_adapter "$grid_adapter" \
+    --answer_adapter "$answer_adapter" --data_root "$data" --split_name test \
+    --max_frames 8 --resolution 448 --output "$output/${variant}_448.json"
+done
 
-MODEL_BASE="path/to/HumanOmniV2"
-MODEL_FOC="path/to/FocusOmni"
-DATA="path/to/ConcatBench"
-mkdir -p results
-
-# ============================
-# FocusOmni: 3x3 grid Stage-1 + 8 adaptive frames + segment-cropped audio
-# ============================
-srun "${PY}" eval_concat.py \
-    --model_path "${MODEL_FOC}" --data_root "${DATA}" \
-    --grid_size 3 --max_frames 8 --resolution 896 --use_audio \
-    --output ./results/concat_focusomni_3x3_8f_audio.json
-
-# ============================
-# HumanOmniV2 baseline: 8 uniformly sampled frames + full audio track
-# (omni-modal backbone baseline; the no-grid path keeps only the answer)
-# ============================
-srun "${PY}" eval_concat.py \
-    --model_path "${MODEL_BASE}" --data_root "${DATA}" \
-    --no_grid --max_frames 8 --resolution 896 --use_audio \
-    --output ./results/concat_humanomniv2_8f_audio.json
-
-echo "==== ConcatBench done ===="
+"$python_bin" "$script_dir/eval_controlled.py" \
+  --base_model "$base_model" --answer_adapter "$answer_adapter" --data_root "$data" \
+  --split_name test --max_frames 8 --resolution 448 --output "$output/controlled_448.json"

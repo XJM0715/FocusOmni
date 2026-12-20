@@ -15,7 +15,7 @@ Strategy (方案 A):
 
 Usage:
   torchrun --nproc_per_node=8 train_lora_sft.py \
-      --model_path path/to/pretrained/HumanOmniV2 \
+      --model_path /path/to/HumanOmniV2 \
       --segment_data_path data/segment_train.jsonl \
       --replay_data_path data/replay_train.jsonl \
       --output_dir ./output/lora_segment \
@@ -486,7 +486,7 @@ def load_jsonl(path: str) -> List[dict]:
 def train():
     # ── Parse args ──
     parser = argparse.ArgumentParser(description="LoRA SFT: learn <segment> prefix for HumanOmniV2")
-    parser.add_argument("--model_path", type=str, default="path/to/pretrained/HumanOmniV2")
+    parser.add_argument("--model_path", type=str, required=True)
     parser.add_argument("--processor_path", type=str, default=None)
     parser.add_argument("--segment_data_path", type=str, required=True)
     parser.add_argument("--replay_data_path", type=str, default=None)
@@ -500,6 +500,8 @@ def train():
     parser.add_argument("--lora_rank", type=int, default=16)
     parser.add_argument("--lora_alpha", type=int, default=32)
     parser.add_argument("--max_video_frames", type=int, default=8)
+    parser.add_argument("--video_resolution", type=int, default=448,
+                        help="shortest edge of training video frames")
     parser.add_argument("--video_fps", type=float, default=1.0)
     parser.add_argument("--checkpoint_every", type=int, default=500)
     parser.add_argument("--eval_steps", type=int, default=100)
@@ -577,15 +579,18 @@ def train():
     logger.info(f"pad_token_id={pad_token_id}, eos_token_id={processor.tokenizer.eos_token_id}")
 
     # ── Constrain video frame resolution to avoid OOM ──
+    res = args.video_resolution
     if hasattr(processor, 'video_processor'):
         processor.video_processor.fps = 1.0
         processor.video_processor.max_frames = args.max_video_frames
-        processor.video_processor.size = {"shortest_edge": 224}
-        processor.video_processor.max_pixels = 224 * 224
-        logger.info(f"Video processor: max_frames={args.max_video_frames}, max_pixels=50176")
+        processor.video_processor.size = {"shortest_edge": res}
+        processor.video_processor.max_pixels = res * res
+        logger.info(f"Video processor: max_frames={args.max_video_frames}, "
+                    f"shortest_edge={res}, max_pixels={res * res}")
     if hasattr(processor, 'image_processor'):
-        processor.image_processor.max_pixels = 224 * 224
-        processor.image_processor.size = {"shortest_edge": 224}
+        # grid images must match the eval-time image processor settings
+        processor.image_processor.max_pixels = 2 * 1024 * 1024
+        processor.image_processor.size = {"shortest_edge": 448}
 
     # ── Build LoRA model ──
     lora_cfg = LoRAConfig(rank=args.lora_rank, alpha=args.lora_alpha)

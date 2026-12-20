@@ -3,6 +3,7 @@
 import os
 import json
 import re
+import av
 import torch
 import argparse
 from tqdm import tqdm
@@ -91,11 +92,13 @@ def main():
 
     qa_path = os.path.join(args.concat_dir, "qa.json")
     meta_path = os.path.join(args.concat_dir, "meta.json")
-    with open(qa_path, "r") as f:
+    with open(qa_path, "r", encoding="utf-8-sig") as f:
         qa_data = json.load(f)
-    with open(meta_path, "r") as f:
+    with open(meta_path, "r", encoding="utf-8-sig") as f:
         meta_data = json.load(f)
 
+    if len(qa_data) != len(meta_data):
+        raise ValueError("qa.json and meta.json must have the same number of rows")
     if args.max_samples:
         qa_data = qa_data[:args.max_samples]
         meta_data = meta_data[:args.max_samples]
@@ -104,9 +107,9 @@ def main():
 
     for idx, (qa, meta) in enumerate(tqdm(zip(qa_data, meta_data), total=len(qa_data),
                                            desc="Generating 3-tag outputs")):
-        segment = meta.get("asked_segment_interval")
-        if segment is None:
-            continue
+        if meta["qa_index"] != idx or meta["concat_video"] != qa["video"]:
+            raise ValueError(f"QA and metadata are out of order at row {idx}")
+        segment = meta["asked_segment_interval"]
 
         video_path = os.path.join(args.concat_dir, qa["video"])
 
@@ -132,6 +135,9 @@ def main():
             f"that leads to this answer."
         )
 
+        with av.open(video_path) as container:
+            use_audio_in_video = bool(container.streams.audio)
+
         message = [{
             "role": "system",
             "content": [{"type": "text", "text": SYSTEM_PROMPT}]
@@ -139,22 +145,22 @@ def main():
             "role": "user",
             "content": [
                 {"type": "video", "video": video_path, "max_frames": MAX_FRAMES, "fps": FPS},
-                {"type": "text", "text": f"Here is a video.\n{text_prompt}"}
+                {"type": "text", "text": text_prompt}
             ]
         }]
 
-        audios, images, videos = process_mm_info(message, use_audio_in_video=False)
-
-        video_token = getattr(processor, 'video_token', '<|video_pad|>')
-        chat_text = (
-            f"<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n"
-            f"<|im_start|>user\n{video_token}{text_prompt}<|im_end|>\n"
-            f"<|im_start|>assistant\n"
+        chat_text = processor.apply_chat_template(
+            message, tokenize=False, add_generation_prompt=True
+        )
+        audios, _, videos, video_kwargs = process_mm_info(
+            message, use_audio_in_video=use_audio_in_video, return_video_kwargs=True
         )
 
         model_inputs = processor(
-            text=[chat_text], videos=videos,
-            return_tensors="pt", padding=True, use_audio_in_video=False
+            text=[chat_text], audio=audios, videos=videos,
+            # The pinned processor takes a scalar FPS. The reader returns one per video.
+            fps=video_kwargs["fps"][0],
+            return_tensors="pt", padding=True, use_audio_in_video=use_audio_in_video
         )
         model_inputs = {k: v.to(model.device) if isinstance(v, torch.Tensor) else v
                         for k, v in model_inputs.items()}
@@ -162,7 +168,7 @@ def main():
         with torch.inference_mode():
             output_ids = model.generate(
                 **model_inputs,
-                use_audio_in_video=False,
+                use_audio_in_video=use_audio_in_video,
                 max_new_tokens=args.max_new_tokens,
                 do_sample=False,
                 eos_token_id=processor.tokenizer.eos_token_id,

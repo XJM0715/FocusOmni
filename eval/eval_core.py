@@ -4,10 +4,7 @@ Import this from every eval script — no code duplication.
 """
 
 import re, os, subprocess, tempfile
-import torch
-import av
 from typing import Optional, Tuple
-from qwen_omni_utils import process_mm_info
 
 # ── System prompts ───────────────────────────────────────────────────
 
@@ -97,20 +94,20 @@ def extract_audio_segment(video_path, start, end):
         "-i", video_path, "-vn", "-acodec", "pcm_s16le", "-ar", "16000",
         "-ac", "1", tmp.name,
     ]
-    subprocess.run(cmd, capture_output=True, timeout=30)
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        os.unlink(tmp.name)
+        raise
     return tmp.name
 
 
 def check_video_has_audio(video_path):
     """Check if a video file contains an audio track."""
     try:
-        container = av.open(video_path)
-        for stream in container.streams:
-            if stream.type == "audio":
-                container.close()
-                return True
-        container.close()
-        return False
+        import av
+        with av.open(video_path) as container:
+            return any(stream.type == "audio" for stream in container.streams)
     except Exception:
         return False
 
@@ -119,6 +116,7 @@ def get_video_info(video_path):
     """Return (total_duration, total_frames) for a video file."""
     dur, frames = 60.0, 100
     try:
+        import av
         container = av.open(video_path)
         vs = next((s for s in container.streams if s.type == 'video'), None)
         if vs:
@@ -146,6 +144,9 @@ TYPE_HINTS = {
 # ── Inference helpers ────────────────────────────────────────────────
 
 def _run_inference(model, processor, device, msg, max_new_tokens, use_audio=False):
+    import torch
+    from qwen_omni_utils import process_mm_info
+
     """Shared inference — single forward pass.
     Note: use_audio_in_video is always False because we handle audio as a
     separate content block (not embedded in video). Setting it True causes
@@ -252,9 +253,11 @@ def run_dense_stage2(model, processor, device, video_path, question,
         {"role": "system", "content": [{"type": "text", "text": sys_prompt}]},
         {"role": "user", "content": user_content},
     ]
-    output = _run_inference(model, processor, device, msg, max_new_tokens, use_audio=False)
-    # Clean up temp audio file
-    if audio_tmp and os.path.exists(audio_tmp):
-        try: os.unlink(audio_tmp)
-        except Exception: pass
-    return output
+    try:
+        return _run_inference(model, processor, device, msg, max_new_tokens, use_audio=False)
+    finally:
+        if audio_tmp:
+            try:
+                os.unlink(audio_tmp)
+            except FileNotFoundError:
+                pass

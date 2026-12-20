@@ -13,6 +13,11 @@ grid_cache/
 output/
 # keep the released train/val/test split definition
 !concat_dataset/split_v2_70_10_20.json
+!concat_dataset/manifest.json
+!results/reference/**/*.json
+gemini_4tag.sqlite3*
+*.mp4
+*.wav
 
 # ── Model checkpoints ───────────────────────────────────
 *.safetensors

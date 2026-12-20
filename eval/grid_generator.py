@@ -1,7 +1,7 @@
 """
 Grid image generator: project video timeline onto a K×K spatial grid.
 
-Core idea: reformulate temporal grounding as
+Core idea from Grid-VidLM (Wang et al.): reformulate temporal grounding as
 spatial visual search. Instead of scanning frames sequentially, the model
 perceives the entire timeline at a glance through a composite grid image.
 
@@ -13,7 +13,6 @@ import json
 import subprocess
 import tempfile
 import shutil
-import av
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -21,6 +20,7 @@ from PIL import Image, ImageDraw, ImageFont
 def get_video_duration(video_path):
     """Get video duration in seconds using av, falling back to ffprobe."""
     try:
+        import av
         container = av.open(video_path)
         vs = next((s for s in container.streams if s.type == 'video'), None)
         if vs and vs.duration:

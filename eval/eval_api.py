@@ -21,6 +21,9 @@ Usage:
 
 import os, sys, json, re, base64, argparse, io, time, random
 from collections import defaultdict
+from pathlib import Path
+
+from bench import DEFAULT_SPLIT, load_concat
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import av
@@ -507,14 +510,14 @@ def main():
                         help='Skip first N samples (resume from checkpoint)')
     parser.add_argument('--data_root', type=str, default=DATA_ROOT)
     parser.add_argument('--output', type=str, default=None)
-    parser.add_argument('--split_file', type=str, default=None)
+    parser.add_argument('--split_file', type=Path, default=DEFAULT_SPLIT)
     parser.add_argument('--split_name', type=str, default='test',
                         choices=['train', 'val', 'test'])
     parser.add_argument('--base_url', type=str, default=os.environ.get('API_BASE_URL', ''),
                         help='OpenAI-compatible relay base URL, e.g. https://host/v1')
     parser.add_argument('--model_id', type=str, default=None,
                         help='Override the relay-side model ID')
-    parser.add_argument('--video_mode', type=str, default='video',
+    parser.add_argument('--video_mode', type=str, default='frames',
                         choices=['video', 'frames'],
                         help='gpt6sol/gemini4argon: native video or uniform frames')
     parser.add_argument('--video_max_mb', type=int, default=10,
@@ -559,32 +562,11 @@ def main():
               f'video_mode={args.video_mode}')
     extra_body = json.loads(args.extra_body) if args.extra_body else None
 
-    # Load data
-    qa_path = os.path.join(args.data_root, 'qa_4tag.json')
-    meta_path = os.path.join(args.data_root, 'meta.json')
-    with open(qa_path, 'r', encoding='utf-8') as f:
-        qa_data = json.load(f)
-    meta_list = []
-    if os.path.exists(meta_path):
-        with open(meta_path, 'r', encoding='utf-8') as f:
-            meta_list = json.load(f)
-
-    total_available = len(qa_data)
-    meta_aligned = meta_list  # aligned with the ORIGINAL qa_data order
-    if args.split_file:
-        split = json.load(open(args.split_file, 'r', encoding='utf-8'))
-        keep = set(split['splits'][args.split_name])
-        has_qidx = bool(qa_data) and 'qa_index' in qa_data[0]
-        idxs = ([i for i, q in enumerate(qa_data) if q.get('qa_index', 0) in keep]
-                if has_qidx else [i for i in sorted(keep) if i < len(qa_data)])
-        qa_data = [qa_data[i] for i in idxs]
-        meta_aligned = [meta_list[i] if i < len(meta_list) else {} for i in idxs]
-    else:
-        idxs = list(range(len(qa_data)))
-    if args.max_samples:
-        qa_data = qa_data[:args.max_samples]
-        meta_aligned = meta_aligned[:args.max_samples]
-        idxs = idxs[:args.max_samples]
+    all_qa, metadata, idxs = load_concat(
+        args.data_root, args.split_file, args.split_name, args.max_samples)
+    total_available = len(all_qa)
+    qa_data = [all_qa[idx] for idx in idxs]
+    meta_aligned = [metadata[idx] for idx in idxs]
 
     # ── Resume / skip support ──
     out_path = args.output or f'./api_{args.model}_8f.json'
@@ -672,6 +654,7 @@ def main():
             'attach_audio': getattr(args, 'attach_audio', 'none'),
             'usage': run_stats['usage'],
         }
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
         with open(out_path, 'w', encoding='utf-8') as f:
             json.dump({'summary': summary, 'details': results}, f, indent=2,
                       ensure_ascii=False)
